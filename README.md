@@ -106,11 +106,10 @@ docker.io/azdin/cryptowatch:latest
 docker.io/azdin/cryptowatch:<commit-sha>
 ```
 
-**État de validation :** ajouter la capture du run GitHub Actions après avoir vérifié que le workflow s'est terminé avec succès et que les tags sont visibles sur Docker Hub. Ne pas considérer la publication comme réussie avant cette vérification.
+**État de validation :**
 
 ### Capture 3 — Pipeline GitHub Actions
 
-Ajouter ici la capture d'écran du pipeline GitHub Actions montrant les étapes de build, scan Trivy et publication Docker Hub réussies.
 
 ![Exécution GitHub Actions — Workshop 5 GR5](docs/screenshots/03-github-actions-pipeline.png)
 

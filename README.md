@@ -8,7 +8,7 @@
 
 ---
 
-## Informations du groupe
+### Membres du groupe — GR5
 
 **Groupe :** GR 5
 

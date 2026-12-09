@@ -67,12 +67,13 @@ jobs:
         run: npm run build
 
   # ---------------------------------------------------------------------------
-  # Étape 2a : SAST SonarQube Cloud (Workshop 2)
-  # Organisation : mdcc-g5 / projet : devsecops-g5 (définis dans
-  # sonar-project.properties). Plus de runner self-hosted nécessaire.
+  # Étape 2a : SAST SonarQube (Workshop 2 — via Docker + Security Quality Gate)
+  # Démarre une instance SonarQube Community éphémère sur un réseau isolé,
+  # applique une Quality Gate sécurité (0 vulnérabilité), exécute le scanner
+  # officiel et archive les rapports JSON en artifact.
   # ---------------------------------------------------------------------------
   sast-sonarqube:
-    name: 2a - SAST SonarQube Cloud (Quality Gate)
+    name: 2a - SAST SonarQube (Quality Gate)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -81,15 +82,118 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: SonarQube Cloud scan et attente de la Quality Gate
-        uses: SonarSource/sonarqube-scan-action@v6
+      - name: Configure kernel parameters for SonarQube
+        run: |
+          sudo sysctl -w vm.max_map_count=524288
+          sudo sysctl -w fs.file-max=131072
+
+      - name: Start ephemeral SonarQube Community container
+        run: |
+          docker network create sonar-net
+          docker run -d \
+            --name ci-sonarqube \
+            --network sonar-net \
+            -p 127.0.0.1:9000:9000 \
+            -e SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=true \
+            sonarqube:community
+
+          for attempt in $(seq 1 60); do
+            STATUS=$(curl -s http://127.0.0.1:9000/api/system/status | grep -o '"status":"[^"]*"' || true)
+            if [ "$STATUS" = '"status":"UP"' ]; then
+              echo "SonarQube is UP."
+              exit 0
+            fi
+            sleep 3
+          done
+
+          echo "SonarQube did not become ready in time."
+          docker logs ci-sonarqube | tail -n 100
+          exit 1
+
+      - name: Configure project, Security Quality Gate and ephemeral token
+        id: sonar_setup
+        run: |
+          DEFAULT_USER="admin"
+          DEFAULT_PASS="admin"
+          EPHEMERAL_PASS="SonarCi$(openssl rand -hex 12)!9"
+          echo "::add-mask::${EPHEMERAL_PASS}"
+
+          curl -fsS -u "${DEFAULT_USER}:${DEFAULT_PASS}" \
+            -X POST "http://127.0.0.1:9000/api/users/change_password" \
+            -d "login=${DEFAULT_USER}" \
+            -d "previousPassword=${DEFAULT_PASS}" \
+            -d "password=${EPHEMERAL_PASS}"
+
+          TOKEN_JSON=$(curl -fsS -u "${DEFAULT_USER}:${EPHEMERAL_PASS}" \
+            -X POST "http://127.0.0.1:9000/api/user_tokens/generate" \
+            -d "name=ci-ephemeral-token")
+          SONAR_TOKEN=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' <<< "$TOKEN_JSON")
+          echo "::add-mask::${SONAR_TOKEN}"
+          echo "token=${SONAR_TOKEN}" >> "$GITHUB_OUTPUT"
+
+          curl -fsS -u "${SONAR_TOKEN}:" \
+            -X POST "http://127.0.0.1:9000/api/projects/create" \
+            -d "project=CryptoWatch" \
+            -d "name=CryptoWatch" > /dev/null
+
+          GATE_JSON=$(curl -fsS -u "${SONAR_TOKEN}:" \
+            -X POST "http://127.0.0.1:9000/api/qualitygates/create" \
+            --data-urlencode "name=DevSecOps Security Gate")
+          GATE_NAME=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])' <<< "$GATE_JSON")
+
+          curl -fsS -u "${SONAR_TOKEN}:" \
+            -X POST "http://127.0.0.1:9000/api/qualitygates/create_condition" \
+            --data-urlencode "gateName=${GATE_NAME}" \
+            -d "metric=vulnerabilities" \
+            -d "op=GT" \
+            -d "error=0" > /dev/null
+
+          curl -fsS -u "${SONAR_TOKEN}:" \
+            -X POST "http://127.0.0.1:9000/api/qualitygates/select" \
+            --data-urlencode "gateName=${GATE_NAME}" \
+            -d "projectKey=CryptoWatch" > /dev/null
+
+      - name: Run SonarScanner and wait for Quality Gate
         env:
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_TOKEN: ${{ steps.sonar_setup.outputs.token }}
+        run: |
+          docker run --rm \
+            --network sonar-net \
+            -e SONAR_HOST_URL="http://ci-sonarqube:9000" \
+            -e SONAR_TOKEN="${SONAR_TOKEN}" \
+            -v "${GITHUB_WORKSPACE}:/usr/src" \
+            sonarsource/sonar-scanner-cli \
+            -Dsonar.working.directory=/tmp/.scannerwork \
+            -Dsonar.qualitygate.wait=true \
+            -Dsonar.qualitygate.timeout=300
+
+      - name: Export SonarQube reports
+        if: always() && steps.sonar_setup.outputs.token != ''
+        env:
+          SONAR_TOKEN: ${{ steps.sonar_setup.outputs.token }}
+        run: |
+          mkdir -p sonarqube-reports
+          curl -fsS -u "${SONAR_TOKEN}:" \
+            "http://127.0.0.1:9000/api/qualitygates/project_status?projectKey=CryptoWatch" \
+            -o sonarqube-reports/quality-gate.json || true
+          curl -fsS -u "${SONAR_TOKEN}:" \
+            "http://127.0.0.1:9000/api/issues/search?componentKeys=CryptoWatch&types=VULNERABILITY,BUG&ps=100" \
+            -o sonarqube-reports/issues.json || true
+
+      - name: Upload SonarQube reports
+        if: always()
+        uses: actions/upload-artifact@v4
         with:
-          args: >
-            -Dsonar.organization=mdcc-g5
-            -Dsonar.projectKey=devsecops-g5
-            -Dsonar.qualitygate.wait=true
+          name: sonarqube-report
+          path: sonarqube-reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Cleanup SonarQube container
+        if: always()
+        run: |
+          docker rm -f ci-sonarqube 2>/dev/null || true
+          docker network rm sonar-net 2>/dev/null || true
 
   # ---------------------------------------------------------------------------
   # Étape 2b : SAST Semgrep (Workshop 2)

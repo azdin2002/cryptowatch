@@ -17,8 +17,8 @@ Le pipeline `CryptoWatch DevSecOps Pipeline` regroupe les contrôles de sécurit
       ┌─────────────────────┼─────────────────────┬──────────────────┐
       ▼                     ▼                     ▼                  ▼
 1. build-quality    2a. sast-sonarqube    2b. sast-semgrep       3. sca
-(ESLint, tsc,       (SonarQube Cloud      (Semgrep --error       (npm audit +
- next build)         + Quality Gate)       sévérité ERROR)        Trivy fs vuln)
+(ESLint, tsc,       (SonarQube Docker     (Semgrep --error       (npm audit +
+ next build)         + Security Gate)      sévérité ERROR)        Trivy fs vuln)
       └─────────────────────┴─────────────────────┴──────────────────┘
                                       │
                                       ▼
@@ -45,7 +45,7 @@ Le pipeline `CryptoWatch DevSecOps Pipeline` regroupe les contrôles de sécurit
 | Étape du pipeline | Job GitHub Actions | Chapitre / Thème | Outils utilisés |
 |---|---|---|---|
 | Qualité & Build | `build-quality` | Développement sécurisé | Node.js 22, ESLint, TypeScript (`tsc --noEmit`), Next.js build |
-| Analyse statique (SAST) | `sast-sonarqube` | Chapitre 2 — Sécurité du Code Source | SonarQube Cloud (`SonarSource/sonarqube-scan-action`) |
+| Analyse statique (SAST) | `sast-sonarqube` | Chapitre 2 — Sécurité du Code Source | SonarQube Community (Docker) + `sonarsource/sonar-scanner-cli` |
 | Analyse statique (SAST) | `sast-semgrep` | Chapitre 2 — Sécurité du Code Source | Semgrep (`--config auto --severity ERROR --error`) |
 | Analyse des dépendances (SCA) | `sca` + `dependabot.yml` | Chapitre 3 — Sécurité des Dépendances | `npm audit`, Trivy (`fs --scanners vuln`), GitHub Dependabot |
 | Sécurité des conteneurs | `image-scan` | Chapitre 5 — Sécurité des Conteneurs | Docker + Trivy (`image vuln,secret` & `fs misconfig,secret`) |
@@ -59,7 +59,7 @@ Le pipeline `CryptoWatch DevSecOps Pipeline` regroupe les contrôles de sécurit
 Chaque étape agit comme un portail de contrôle (*Shift Left*) :
 
 1. **Qualité & compilation (`build-quality`)** : échec bloquant en cas d'erreur ESLint, TypeScript ou Next.js build.
-2. **SAST SonarQube (`sast-sonarqube`)** : attente synchrone de la Quality Gate (`-Dsonar.qualitygate.wait=true`) sur l'organisation `mdcc-g5` / projet `devsecops-g5`.
+2. **SAST SonarQube (`sast-sonarqube`)** : démarrage d'une instance `sonarqube:community` éphémère sur un réseau Docker isolé (`sonar-net`), création d'une Quality Gate sécurité (`DevSecOps Security Gate` : échec bloquant si `vulnerabilities > 0`), analyse via `sonarsource/sonar-scanner-cli` avec `-Dsonar.qualitygate.wait=true` et archivage des rapports JSON (`sonarqube-report`).
 3. **SAST Semgrep (`sast-semgrep`)** : échec bloquant (`--error`) dès qu'une règle de sévérité `ERROR` est déclenchée. Le rapport JSON (`semgrep-report.json`) est archivé en artifact 14 jours.
 4. **SCA (`sca`)** : échec bloquant si `npm audit --audit-level=high` ou Trivy détecte une vulnérabilité `HIGH` ou `CRITICAL` dans les dépendances (`package-lock.json`).
 5. **Conteneur & IaC (`image-scan`)** : double scan Trivy :
@@ -90,9 +90,10 @@ Configurer les secrets suivants dans **Settings → Secrets and variables → Ac
 
 | Secret | Job concerné | Rôle |
 |---|---|---|
-| `SONAR_TOKEN` | `sast-sonarqube` | Authentification vers SonarQube Cloud (`mdcc-g5` / `devsecops-g5`) |
 | `DOCKERHUB_USERNAME` | `publish` | Identifiant Docker Hub pour le tag et le push de l'image |
 | `DOCKERHUB_TOKEN` | `publish` | Access Token Docker Hub (privilèges minimum push sur le dépôt) |
+
+> L'étape `sast-sonarqube` génère automatiquement un jeton éphémère dans son conteneur SonarQube isolé, sans nécessiter de secret externe ni de runner self-hosted.
 
 ---
 

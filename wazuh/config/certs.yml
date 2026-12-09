@@ -4,8 +4,8 @@ nodes:
     - name: wazuh.indexer
       ip: wazuh.indexer
 
-  # Wazuh server nodes
-  # Use node_type only with more than one Wazuh manager
+  # Wazuh server nodes..
+  # Use node_type only with more than one Wazuh manager .. 
   server:
     - name: wazuh.manager
       ip: wazuh.manager

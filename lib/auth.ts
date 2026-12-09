@@ -51,7 +51,10 @@ export const authOptions: NextAuthOptions = {
   ],
   session: {
     strategy: "jwt",
+    maxAge: 8 * 60 * 60, // 8 hours
+    updateAge: 60 * 60, // 1 hour
   },
+  useSecureCookies: Boolean(process.env.NEXTAUTH_URL?.startsWith("https://")),
   callbacks: {
     async jwt({ token, user }) {
       if (user) {

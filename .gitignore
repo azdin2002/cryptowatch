@@ -53,4 +53,13 @@ wazuh/*.bak
 wazuh/config/**/*.bak
 wazuh/config/wazuh_indexer/internal_users.yml
 wazuh/config/wazuh_dashboard/wazuh.yml
+
+# CI security scan artifacts
+npm-audit.json
+semgrep-report.json
+trivy-*-report.txt
+zap-reports/
+sonarqube-reports/
+*.tar.gz
+.scannerwork/
 wazuh/wazuh-agent_*.deb

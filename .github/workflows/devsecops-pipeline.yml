@@ -1,0 +1,393 @@
+name: CryptoWatch DevSecOps Pipeline
+
+# Pipeline unique regroupant les workshops 2 à 5 (le workshop 6, Wazuh,
+# supervise l'environnement d'exécution en continu, hors CI).
+#
+#   build-quality ──┐
+#   sast-sonarqube ─┤
+#   sast-semgrep ───┼─► image-scan ─► dast ─► publish (main uniquement)
+#   sca ────────────┘
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+    inputs:
+      run_active_scan:
+        description: 'Lancer le scan ZAP actif (uniquement sur le conteneur de test éphémère)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devsecops-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+  LOCAL_IMAGE: cryptowatch:${{ github.sha }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Étape 1 : qualité et build (Workshops 2, 4, 5)
+  # ---------------------------------------------------------------------------
+  build-quality:
+    name: 1 - Lint, TypeScript et build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: TypeScript
+        run: npx tsc --noEmit
+
+      - name: Build Next.js
+        run: npm run build
+
+  # ---------------------------------------------------------------------------
+  # Étape 2a : SAST SonarQube Cloud (Workshop 2)
+  # Organisation : mdcc-g5 / projet : devsecops-g5 (définis dans
+  # sonar-project.properties). Plus de runner self-hosted nécessaire.
+  # ---------------------------------------------------------------------------
+  sast-sonarqube:
+    name: 2a - SAST SonarQube Cloud (Quality Gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: SonarQube Cloud scan et attente de la Quality Gate
+        uses: SonarSource/sonarqube-scan-action@v6
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.organization=mdcc-g5
+            -Dsonar.projectKey=devsecops-g5
+            -Dsonar.qualitygate.wait=true
+
+  # ---------------------------------------------------------------------------
+  # Étape 2b : SAST Semgrep (Workshop 2)
+  # --error : le job échoue si une règle de sévérité ERROR est déclenchée.
+  # ---------------------------------------------------------------------------
+  sast-semgrep:
+    name: 2b - SAST Semgrep
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Semgrep scan
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src" -w /src \
+            semgrep/semgrep \
+            semgrep scan --config auto --severity ERROR --error \
+              --json --output /src/semgrep-report.json /src
+
+      - name: Upload Semgrep report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: semgrep-report.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Étape 3 : SCA (Workshop 3 adapté à npm)
+  # Dependabot (alertes + mises à jour) tourne en continu via dependabot.yml.
+  # ---------------------------------------------------------------------------
+  sca:
+    name: 3 - SCA (npm audit + Trivy dépendances)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: npm audit (High et Critical)
+        run: npm audit --audit-level=high
+
+      - name: Trivy - vulnérabilités des dépendances (package-lock.json)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          skip-dirs: node_modules,.git,.next
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          format: table
+          output: trivy-sca-report.txt
+
+      - name: Upload SCA report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sca-report
+          path: trivy-sca-report.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Étape 4 : sécurité de l'image Docker (Workshop 5)
+  # ---------------------------------------------------------------------------
+  image-scan:
+    name: 4 - Build image et scan Trivy
+    needs: [build-quality, sast-sonarqube, sast-semgrep, sca]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Build de l'image Docker
+        run: docker build --pull -t "$LOCAL_IMAGE" .
+
+      - name: Trivy - image (CVE et secrets)
+        id: trivy-image
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          scanners: vuln,secret
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          format: table
+          output: trivy-image-report.txt
+          timeout: 15m
+
+      - name: Trivy - Dockerfile et dépôt (misconfig et secrets)
+        id: trivy-config
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: misconfig,secret
+          skip-dirs: node_modules,.git,.next
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          format: table
+          output: trivy-config-report.txt
+          timeout: 15m
+
+      - name: Upload Trivy reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-reports
+          path: |
+            trivy-image-report.txt
+            trivy-config-report.txt
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Security gate (HIGH / CRITICAL)
+        if: always()
+        env:
+          IMAGE_OUTCOME: ${{ steps.trivy-image.outcome }}
+          CONFIG_OUTCOME: ${{ steps.trivy-config.outcome }}
+        run: |
+          echo "Scan image : $IMAGE_OUTCOME"
+          echo "Scan config : $CONFIG_OUTCOME"
+          if [ "$IMAGE_OUTCOME" != "success" ] || [ "$CONFIG_OUTCOME" != "success" ]; then
+            echo "Security gate FAILED : l'image ne sera ni testée ni publiée."
+            exit 1
+          fi
+          echo "Security gate OK."
+
+      - name: Sauvegarde de l'image pour les jobs suivants
+        run: docker save "$LOCAL_IMAGE" | gzip > cryptowatch-image.tar.gz
+
+      - name: Upload de l'image
+        uses: actions/upload-artifact@v4
+        with:
+          name: cryptowatch-image
+          path: cryptowatch-image.tar.gz
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # Étape 5 : DAST OWASP ZAP (Workshop 4)
+  # ---------------------------------------------------------------------------
+  dast:
+    name: 5 - DAST OWASP ZAP
+    needs: [image-scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download image
+        uses: actions/download-artifact@v4
+        with:
+          name: cryptowatch-image
+
+      - name: Load image
+        run: gunzip -c cryptowatch-image.tar.gz | docker load
+
+      - name: Prepare ZAP reports directory
+        run: |
+          mkdir -p zap-reports
+          chmod 777 zap-reports
+
+      - name: Create isolated Docker network
+        run: docker network create zap-net
+
+      - name: Start temporary MongoDB
+        run: |
+          docker run -d --name zap-mongo --network zap-net mongo:7
+          for attempt in $(seq 1 30); do
+            if docker exec zap-mongo mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok' 2>/dev/null | grep -q '1'; then
+              echo 'MongoDB is ready.'
+              exit 0
+            fi
+            sleep 2
+          done
+          echo 'MongoDB did not become ready in time.'
+          docker logs zap-mongo
+          exit 1
+
+      - name: Start CryptoWatch test container
+        run: |
+          docker run -d \
+            --name cryptowatch-zap \
+            --network zap-net \
+            -p 3002:3000 \
+            -e NODE_ENV=production \
+            -e MONGODB_URI='mongodb://zap-mongo:27017/cryptowatch' \
+            -e NEXTAUTH_URL='http://cryptowatch-zap:3000' \
+            -e NEXTAUTH_SECRET='zap-ci-only-placeholder-secret-not-for-production' \
+            -e CRON_SECRET='zap-ci-only-placeholder-cron-secret' \
+            "$LOCAL_IMAGE"
+
+      - name: Wait for CryptoWatch
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:3002/ > /dev/null; then
+              echo 'CryptoWatch is responding.'
+              exit 0
+            fi
+            sleep 5
+          done
+          echo 'CryptoWatch did not become ready in time.'
+          docker logs cryptowatch-zap
+          exit 1
+
+      - name: ZAP Baseline scan (passif)
+        run: |
+          docker run --rm \
+            --network zap-net \
+            -v "$GITHUB_WORKSPACE/zap-reports:/zap/wrk/:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+              -t http://cryptowatch-zap:3000 \
+              -m 2 \
+              -r zap-baseline-report.html \
+              -J zap-baseline-report.json \
+              -w zap-baseline-report.md \
+              -I
+
+      - name: ZAP Full scan (actif, optionnel)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_active_scan }}
+        run: |
+          docker run --rm \
+            --network zap-net \
+            -v "$GITHUB_WORKSPACE/zap-reports:/zap/wrk/:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-full-scan.py \
+              -t http://cryptowatch-zap:3000 \
+              -m 3 \
+              -r zap-full-report.html \
+              -J zap-full-report.json \
+              -w zap-full-report.md \
+              -I
+
+      - name: Upload ZAP reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-dast-reports
+          path: zap-reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Container logs on failure
+        if: failure()
+        run: docker logs cryptowatch-zap || true
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f cryptowatch-zap zap-mongo 2>/dev/null || true
+          docker network rm zap-net 2>/dev/null || true
+
+  # ---------------------------------------------------------------------------
+  # Étape 6 : publication (uniquement si TOUT est passé, sur main)
+  # ---------------------------------------------------------------------------
+  publish:
+    name: 6 - Publication Docker Hub
+    needs: [build-quality, sast-sonarqube, sast-semgrep, sca, image-scan, dast]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download image
+        uses: actions/download-artifact@v4
+        with:
+          name: cryptowatch-image
+
+      - name: Load image
+        run: gunzip -c cryptowatch-image.tar.gz | docker load
+
+      - name: Login, tag et push
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "Configurer DOCKERHUB_USERNAME et DOCKERHUB_TOKEN dans les secrets GitHub."
+            exit 1
+          fi
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          IMAGE="docker.io/${DOCKERHUB_USERNAME}/cryptowatch"
+          docker tag "$LOCAL_IMAGE" "${IMAGE}:${GITHUB_SHA}"
+          docker tag "$LOCAL_IMAGE" "${IMAGE}:latest"
+          docker push "${IMAGE}:${GITHUB_SHA}"
+          docker push "${IMAGE}:latest"
+          echo "Publié : ${IMAGE}:${GITHUB_SHA} et ${IMAGE}:latest"

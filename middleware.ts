@@ -22,6 +22,7 @@ const buildContentSecurityPolicy = (nonce: string) =>
     "base-uri 'self'",
     "form-action 'self'",
     "object-src 'none'",
+    "worker-src 'self'",
   ].join("; ");
 
 export const middleware = async (request: NextRequest) => {

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { headers } from "next/headers";
 
 import { NotificationToaster } from "@/components/layout/NotificationToaster";
 import { ThemeProvider } from "@/components/layout/ThemeProvider";
@@ -11,11 +12,14 @@ export const metadata: Metadata = {
   description: "Real-time cryptocurrency market tracking dashboard",
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  // Lire les en-têtes rend le rendu dynamique : Next.js applique alors le nonce de la CSP à ses scripts.
+  const nonce = (await headers()).get("x-nonce") ?? undefined;
+
   return (
     <html
       lang="en"
@@ -23,7 +27,7 @@ export default function RootLayout({
       className="h-full antialiased"
     >
       <body className="min-h-full flex flex-col bg-background text-foreground">
-        <ThemeProvider>
+        <ThemeProvider nonce={nonce}>
           <ReduxProvider>
             {children}
             <NotificationToaster />

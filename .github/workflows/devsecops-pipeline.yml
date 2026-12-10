@@ -1,5 +1,4 @@
 name: CryptoWatch DevSecOps Pipeline
-
 # Pipeline unique regroupant les workshops 2 à 5 (le workshop 6, Wazuh,
 # supervise l'environnement d'exécution en continu, hors CI).
 #
@@ -7,7 +6,6 @@ name: CryptoWatch DevSecOps Pipeline
 #   sast-sonarqube ─┤
 #   sast-semgrep ───┼─► image-scan ─► dast ─► publish (main uniquement)
 #   sca ────────────┘
-
 on:
   push:
     branches:
@@ -24,18 +22,14 @@ on:
         required: false
         default: false
         type: boolean
-
 permissions:
   contents: read
-
 concurrency:
   group: devsecops-${{ github.ref }}
   cancel-in-progress: true
-
 env:
   NODE_VERSION: '22'
   LOCAL_IMAGE: cryptowatch:${{ github.sha }}
-
 jobs:
   # ---------------------------------------------------------------------------
   # Étape 1 : qualité et build (Workshops 2, 4, 5)
@@ -47,25 +41,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-
       - name: Install dependencies
-        run: npm ci
-
+        run: npm ci --ignore-scripts
       - name: ESLint
         run: npm run lint
-
       - name: TypeScript
-        run: npx tsc --noEmit
-
+        run: ./node_modules/.bin/tsc --noEmit
       - name: Build Next.js
         run: npm run build
-
   # ---------------------------------------------------------------------------
   # Étape 2a : SAST SonarQube (Workshop 2 — via Docker + Security Quality Gate)
   # Démarre une instance SonarQube Community éphémère sur un réseau isolé,
@@ -81,12 +69,10 @@ jobs:
         uses: actions/checkout@v6
         with:
           fetch-depth: 0
-
       - name: Configure kernel parameters for SonarQube
         run: |
           sudo sysctl -w vm.max_map_count=524288
           sudo sysctl -w fs.file-max=131072
-
       - name: Start ephemeral SonarQube Community container
         run: |
           docker network create sonar-net
@@ -96,7 +82,6 @@ jobs:
             -p 127.0.0.1:9000:9000 \
             -e SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=true \
             sonarqube:community
-
           for attempt in $(seq 1 60); do
             STATUS=$(curl -s http://127.0.0.1:9000/api/system/status | grep -o '"status":"[^"]*"' || true)
             if [ "$STATUS" = '"status":"UP"' ]; then
@@ -105,11 +90,9 @@ jobs:
             fi
             sleep 3
           done
-
           echo "SonarQube did not become ready in time."
           docker logs ci-sonarqube | tail -n 100
           exit 1
-
       - name: Configure project, Security Quality Gate and ephemeral token
         id: sonar_setup
         run: |
@@ -117,42 +100,35 @@ jobs:
           DEFAULT_PASS="admin"
           EPHEMERAL_PASS="SonarCi$(openssl rand -hex 12)!9"
           echo "::add-mask::${EPHEMERAL_PASS}"
-
           curl -fsS -u "${DEFAULT_USER}:${DEFAULT_PASS}" \
             -X POST "http://127.0.0.1:9000/api/users/change_password" \
             -d "login=${DEFAULT_USER}" \
             -d "previousPassword=${DEFAULT_PASS}" \
             -d "password=${EPHEMERAL_PASS}"
-
           TOKEN_JSON=$(curl -fsS -u "${DEFAULT_USER}:${EPHEMERAL_PASS}" \
             -X POST "http://127.0.0.1:9000/api/user_tokens/generate" \
             -d "name=ci-ephemeral-token")
           SONAR_TOKEN=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])' <<< "$TOKEN_JSON")
           echo "::add-mask::${SONAR_TOKEN}"
           echo "token=${SONAR_TOKEN}" >> "$GITHUB_OUTPUT"
-
           curl -fsS -u "${SONAR_TOKEN}:" \
             -X POST "http://127.0.0.1:9000/api/projects/create" \
             -d "project=CryptoWatch" \
             -d "name=CryptoWatch" > /dev/null
-
           GATE_JSON=$(curl -fsS -u "${SONAR_TOKEN}:" \
             -X POST "http://127.0.0.1:9000/api/qualitygates/create" \
             --data-urlencode "name=DevSecOps Security Gate")
           GATE_NAME=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])' <<< "$GATE_JSON")
-
           curl -fsS -u "${SONAR_TOKEN}:" \
             -X POST "http://127.0.0.1:9000/api/qualitygates/create_condition" \
             --data-urlencode "gateName=${GATE_NAME}" \
             -d "metric=vulnerabilities" \
             -d "op=GT" \
             -d "error=0" > /dev/null
-
           curl -fsS -u "${SONAR_TOKEN}:" \
             -X POST "http://127.0.0.1:9000/api/qualitygates/select" \
             --data-urlencode "gateName=${GATE_NAME}" \
             -d "projectKey=CryptoWatch" > /dev/null
-
       - name: Run SonarScanner and wait for Quality Gate
         env:
           SONAR_TOKEN: ${{ steps.sonar_setup.outputs.token }}
@@ -166,7 +142,6 @@ jobs:
             -Dsonar.working.directory=/tmp/.scannerwork \
             -Dsonar.qualitygate.wait=true \
             -Dsonar.qualitygate.timeout=300
-
       - name: Export SonarQube reports
         if: always() && steps.sonar_setup.outputs.token != ''
         env:
@@ -179,7 +154,6 @@ jobs:
           curl -fsS -u "${SONAR_TOKEN}:" \
             "http://127.0.0.1:9000/api/issues/search?componentKeys=CryptoWatch&types=VULNERABILITY,BUG&ps=100" \
             -o sonarqube-reports/issues.json || true
-
       - name: Upload SonarQube reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -188,13 +162,11 @@ jobs:
           path: sonarqube-reports/
           if-no-files-found: warn
           retention-days: 14
-
       - name: Cleanup SonarQube container
         if: always()
         run: |
           docker rm -f ci-sonarqube 2>/dev/null || true
           docker network rm sonar-net 2>/dev/null || true
-
   # ---------------------------------------------------------------------------
   # Étape 2b : SAST Semgrep (Workshop 2)
   # --error : le job échoue si une règle de sévérité ERROR est déclenchée.
@@ -206,7 +178,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-
       - name: Semgrep scan
         run: |
           docker run --rm \
@@ -214,7 +185,6 @@ jobs:
             semgrep/semgrep \
             semgrep scan --config auto --severity ERROR --error \
               --json --output /src/semgrep-report.json /src
-
       - name: Upload Semgrep report
         if: always()
         uses: actions/upload-artifact@v4
@@ -223,7 +193,6 @@ jobs:
           path: semgrep-report.json
           if-no-files-found: warn
           retention-days: 14
-
   # ---------------------------------------------------------------------------
   # Étape 3 : SCA (Workshop 3 adapté à npm)
   # Dependabot (alertes + mises à jour) tourne en continu via dependabot.yml.
@@ -235,21 +204,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-
       - name: Install dependencies
-        run: npm ci
-
+        run: npm ci --ignore-scripts
       - name: npm audit (High et Critical)
         run: npm audit --audit-level=high
-
       - name: Trivy - vulnérabilités des dépendances (package-lock.json)
         uses: aquasecurity/trivy-action@v0.36.0
+
         with:
           scan-type: fs
           scan-ref: .
@@ -259,7 +225,6 @@ jobs:
           exit-code: '1'
           format: table
           output: trivy-sca-report.txt
-
       - name: Upload SCA report
         if: always()
         uses: actions/upload-artifact@v4
@@ -268,7 +233,6 @@ jobs:
           path: trivy-sca-report.txt
           if-no-files-found: ignore
           retention-days: 14
-
   # ---------------------------------------------------------------------------
   # Étape 4 : sécurité de l'image Docker (Workshop 5)
   # ---------------------------------------------------------------------------
@@ -280,10 +244,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
-
       - name: Build de l'image Docker
         run: docker build --pull -t "$LOCAL_IMAGE" .
-
       - name: Trivy - image (CVE et secrets)
         id: trivy-image
         continue-on-error: true
@@ -297,7 +259,6 @@ jobs:
           format: table
           output: trivy-image-report.txt
           timeout: 15m
-
       - name: Trivy - Dockerfile et dépôt (misconfig et secrets)
         id: trivy-config
         continue-on-error: true
@@ -312,7 +273,6 @@ jobs:
           format: table
           output: trivy-config-report.txt
           timeout: 15m
-
       - name: Upload Trivy reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -323,7 +283,6 @@ jobs:
             trivy-config-report.txt
           if-no-files-found: ignore
           retention-days: 14
-
       - name: Security gate (HIGH / CRITICAL)
         if: always()
         env:
@@ -337,17 +296,14 @@ jobs:
             exit 1
           fi
           echo "Security gate OK."
-
       - name: Sauvegarde de l'image pour les jobs suivants
         run: docker save "$LOCAL_IMAGE" | gzip > cryptowatch-image.tar.gz
-
       - name: Upload de l'image
         uses: actions/upload-artifact@v4
         with:
           name: cryptowatch-image
           path: cryptowatch-image.tar.gz
           retention-days: 1
-
   # ---------------------------------------------------------------------------
   # Étape 5 : DAST OWASP ZAP (Workshop 4)
   # ---------------------------------------------------------------------------
@@ -361,18 +317,14 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: cryptowatch-image
-
       - name: Load image
         run: gunzip -c cryptowatch-image.tar.gz | docker load
-
       - name: Prepare ZAP reports directory
         run: |
           mkdir -p zap-reports
-          chmod 777 zap-reports
-
+          sudo chown 1000:1000 zap-reports  # UID de l'utilisateur ZAP, sans droits en écriture pour tous
       - name: Create isolated Docker network
         run: docker network create zap-net
-
       - name: Start temporary MongoDB
         run: |
           docker run -d --name zap-mongo --network zap-net mongo:7
@@ -386,7 +338,6 @@ jobs:
           echo 'MongoDB did not become ready in time.'
           docker logs zap-mongo
           exit 1
-
       - name: Start CryptoWatch test container
         run: |
           docker run -d \
@@ -399,7 +350,6 @@ jobs:
             -e NEXTAUTH_SECRET='zap-ci-only-placeholder-secret-not-for-production' \
             -e CRON_SECRET='zap-ci-only-placeholder-cron-secret' \
             "$LOCAL_IMAGE"
-
       - name: Wait for CryptoWatch
         run: |
           for attempt in $(seq 1 60); do
@@ -412,7 +362,6 @@ jobs:
           echo 'CryptoWatch did not become ready in time.'
           docker logs cryptowatch-zap
           exit 1
-
       - name: ZAP Baseline scan (passif)
         run: |
           docker run --rm \
@@ -426,7 +375,6 @@ jobs:
               -J zap-baseline-report.json \
               -w zap-baseline-report.md \
               -I
-
       - name: ZAP Full scan (actif, optionnel)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_active_scan }}
         run: |
@@ -441,7 +389,6 @@ jobs:
               -J zap-full-report.json \
               -w zap-full-report.md \
               -I
-
       - name: Upload ZAP reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -450,17 +397,14 @@ jobs:
           path: zap-reports/
           if-no-files-found: warn
           retention-days: 14
-
       - name: Container logs on failure
         if: failure()
         run: docker logs cryptowatch-zap || true
-
       - name: Cleanup
         if: always()
         run: |
           docker rm -f cryptowatch-zap zap-mongo 2>/dev/null || true
           docker network rm zap-net 2>/dev/null || true
-
   # ---------------------------------------------------------------------------
   # Étape 6 : publication (uniquement si TOUT est passé, sur main)
   # ---------------------------------------------------------------------------
@@ -475,10 +419,8 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: cryptowatch-image
-
       - name: Load image
         run: gunzip -c cryptowatch-image.tar.gz | docker load
-
       - name: Login, tag et push
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}

@@ -156,7 +156,7 @@ jobs:
             -o sonarqube-reports/issues.json || true
       - name: Upload SonarQube reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sonarqube-report
           path: sonarqube-reports/
@@ -187,7 +187,7 @@ jobs:
               --json --output /src/semgrep-report.json /src
       - name: Upload Semgrep report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: semgrep-report
           path: semgrep-report.json
@@ -227,7 +227,7 @@ jobs:
           output: trivy-sca-report.txt
       - name: Upload SCA report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sca-report
           path: trivy-sca-report.txt
@@ -275,7 +275,7 @@ jobs:
           timeout: 15m
       - name: Upload Trivy reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: trivy-reports
           path: |
@@ -299,7 +299,7 @@ jobs:
       - name: Sauvegarde de l'image pour les jobs suivants
         run: docker save "$LOCAL_IMAGE" | gzip > cryptowatch-image.tar.gz
       - name: Upload de l'image
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cryptowatch-image
           path: cryptowatch-image.tar.gz
@@ -391,7 +391,7 @@ jobs:
               -I
       - name: Upload ZAP reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: zap-dast-reports
           path: zap-reports/
